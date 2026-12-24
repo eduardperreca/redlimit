@@ -45,14 +45,16 @@ if count + n > limit then
   -- There is room for n once the oldest count + n - limit entries have aged out.
   local i = count + n - limit - 1
   local z = redis.call('ZRANGE', KEYS[1], i, i, 'WITHSCORES')
-  return {0, limit - count, z[2] + window - now}
+  -- The limit is fully back once the newest entry has aged out.
+  local newest = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')
+  return {0, limit - count, z[2] + window - now, newest[2] + window - now}
 end
 
 for i = 1, n do
   redis.call('ZADD', KEYS[1], now, ARGV[4] .. '-' .. i)
 end
 redis.call('PEXPIRE', KEYS[1], math.ceil(window / 1000))
-return {1, limit - count - n, 0}
+return {1, limit - count - n, 0, window}
 `)
 
 // Allow implements Limiter.
@@ -76,7 +78,7 @@ func (l *SlidingWindow) AllowN(ctx context.Context, key string, n int) (Result, 
 		Limit:      l.limit,
 		Remaining:  max(int(v[1]), 0), // negative if the limit was lowered
 		RetryAfter: time.Duration(v[2]) * time.Microsecond,
-		ResetIn:    l.window,
+		ResetIn:    time.Duration(v[3]) * time.Microsecond,
 	}, nil
 }
 

@@ -88,6 +88,48 @@ func TestAllowNAndReset(t *testing.T) {
 	}
 }
 
+// A rejected request is not recorded, so it must not push the reset back:
+// ResetIn counts down to when the newest allowed request leaves the window.
+func TestSlidingWindowResetIn(t *testing.T) {
+	rdb := redisClient(t)
+	ctx := context.Background()
+	const window = time.Minute
+	lim := NewSlidingWindow(rdb, 2, window)
+	key := t.Name() + strconv.FormatInt(time.Now().UnixNano(), 10)
+
+	// Two requests, 40s and 10s ago by the clock of Redis.
+	now, err := rdb.Time(ctx).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ago := range []time.Duration{40 * time.Second, 10 * time.Second} {
+		z := redis.Z{Score: float64(now.Add(-ago).UnixMicro()), Member: ago.String()}
+		if err := rdb.ZAdd(ctx, lim.opts.key(key, "sw"), z).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { lim.Reset(ctx, key) })
+
+	res, err := lim.Allow(ctx, key)
+	if err != nil || res.Allowed {
+		t.Fatalf("got allowed=%v err=%v, want rejected", res.Allowed, err)
+	}
+	// 5s of slack for a slow machine.
+	if res.RetryAfter > 20*time.Second || res.RetryAfter < 15*time.Second {
+		t.Errorf("RetryAfter %v, want about 20s", res.RetryAfter)
+	}
+	if res.ResetIn > 50*time.Second || res.ResetIn < 45*time.Second {
+		t.Errorf("ResetIn %v, want about 50s", res.ResetIn)
+	}
+
+	if err := lim.Reset(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := lim.Allow(ctx, key); err != nil || res.ResetIn != window {
+		t.Errorf("allowed request: got ResetIn %v err=%v, want %v", res.ResetIn, err, window)
+	}
+}
+
 // A failover can hand the bucket to a node whose clock is behind the one that
 // last wrote it. Time going backwards must not take tokens away.
 func TestTokenBucketClockBackwards(t *testing.T) {
